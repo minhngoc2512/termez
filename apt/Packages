@@ -1,15 +1,15 @@
 Package: termez
-Version: 0.4.3
+Version: 0.4.4
 Architecture: amd64
 Maintainer: Termez <termez@users.noreply.github.com>
-Installed-Size: 312080
+Installed-Size: 312191
 Depends: libgtk-3-0, libnotify4, libnss3, libxss1, libxtst6, xdg-utils, libatspi2.0-0, libuuid1, libsecret-1-0, libdbus-1-3
 Recommends: libappindicator3-1
-Filename: ./Termez_0.4.3_amd64.deb
-Size: 106219084
-MD5sum: a86eb72eae34656734436101faf0471e
-SHA1: b89e4acfa44e17fb398abb0aff32b8d21e0cf519
-SHA256: c42427bb24f4f79192d80d0d2c5dea0535349f312676cf020de7f5853e32fded
+Filename: ./Termez_0.4.4_amd64.deb
+Size: 106581528
+MD5sum: e88e2906b4ee5dfa9d8148460c195de9
+SHA1: 1a56c7160994bfebf5b5cafe7d7423b68e0794e3
+SHA256: 365dc4c7a874cd241bf4f5bba68b3ff7c446637dcaefd135973f253923e06901
 Section: default
 Priority: optional
 Homepage: https://minhngoc2512.github.io/termez/
