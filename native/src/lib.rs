@@ -39,6 +39,8 @@ mod sync;
 mod totp;
 #[path = "../../src-tauri/src/tunnel.rs"]
 mod tunnel;
+#[path = "../../src-tauri/src/vaultfiles.rs"]
+mod vaultfiles;
 
 use commands::AppState;
 use napi::bindgen_prelude::Buffer;

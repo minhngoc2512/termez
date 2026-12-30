@@ -22,3 +22,4 @@ mod ssh;
 mod sync;
 mod totp;
 mod tunnel;
+mod vaultfiles;

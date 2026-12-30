@@ -116,6 +116,8 @@ An `.rpm` is also attached to each release. Maintainer packaging steps live in
 **Passwords** (KeePassXC-style vault)
 - Folder tree + entry table + detail pane; nested folders
 - Import KeePass **`.kdbx`** files (folder structure preserved)
+- **Attach files or whole folders** (private keys, certificates, `.env`…) to an entry:
+  encrypted on disk, synced end-to-end encrypted, or kept on one device only
 - Masked password field with reveal; `Ctrl+C` copy password / `Ctrl+U` copy URL
   with a **10-second auto-clearing clipboard** countdown
 

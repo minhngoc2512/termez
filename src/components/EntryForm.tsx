@@ -1,13 +1,15 @@
 import { useEffect, useState } from "react";
-import { RefreshCw, Eye, EyeOff } from "lucide-react";
+import { RefreshCw, Eye, EyeOff, FilePlus, FolderPlus, X } from "lucide-react";
 import { api, VaultEntry, VaultEntryInput } from "../lib/ipc";
 import { generatePassword, strength } from "../lib/passwords";
 import { useStore } from "../store";
+import { attachPaths, baseName, LocalOnlyCheck, pickPaths } from "./EntryFiles";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { Button } from "@/components/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { alertDialog } from "../lib/dialogs";
 import { cn } from "@/lib/utils";
 
 interface Props {
@@ -44,6 +46,11 @@ export function EntryForm({ open, entry, initialFolder, onOpenChange, onSaved }:
   const [error, setError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [showPw, setShowPw] = useState(false);
+  // File thêm khi lưu. File đã có của entry được quản lý ở khung chi tiết.
+  const [pending, setPending] = useState<string[]>([]);
+  const [localOnly, setLocalOnly] = useState(false);
+  // Entry đã tạo nhưng gắn file lỗi → bấm Save lần nữa thì sửa entry đó, không tạo thêm.
+  const [savedId, setSavedId] = useState<string | null>(null);
 
   useEffect(() => {
     if (!open) return;
@@ -58,16 +65,24 @@ export function EntryForm({ open, entry, initialFolder, onOpenChange, onSaved }:
     setLinked(entry?.linked_host_id ?? null);
     setError(null);
     setShowPw(false);
+    setPending([]);
+    setLocalOnly(false);
+    setSavedId(null);
   }, [open, entry, initialFolder]);
 
   const st = strength(password);
+
+  async function addPending(directory: boolean) {
+    const picked = await pickPaths(directory);
+    setPending((p) => [...new Set([...p, ...picked])]);
+  }
 
   async function save() {
     if (!title.trim()) return setError("Title is required.");
     setSaving(true);
     setError(null);
     const input: VaultEntryInput = {
-      id: entry?.id ?? null,
+      id: entry?.id ?? savedId,
       title: title.trim(),
       username: username.trim() || null,
       url: url.trim() || null,
@@ -79,8 +94,15 @@ export function EntryForm({ open, entry, initialFolder, onOpenChange, onSaved }:
       totp_secret: totp.trim() || null,
     };
     try {
-      await api.upsertEntry(input);
+      const saved = await api.upsertEntry(input);
+      setSavedId(saved.id);
       onSaved();
+      if (pending.length) {
+        const msg = await attachPaths(saved.id, pending, localOnly);
+        if (msg === null) return;
+        onSaved();
+        if (msg.includes("Skipped")) await alertDialog({ title: "Some files were skipped", message: msg });
+      }
       onOpenChange(false);
     } catch (e) {
       setError(String(e));
@@ -181,6 +203,26 @@ export function EntryForm({ open, entry, initialFolder, onOpenChange, onSaved }:
 
         <Field label="Notes">
           <Textarea rows={2} value={notes} onChange={(e) => setNotes(e.target.value)} />
+        </Field>
+
+        <Field label={entry ? "Add files" : "Files (keys, certificates, …)"}>
+          {pending.length > 0 && (
+            <ul className="divide-y divide-border/60 rounded-md border border-border">
+              {pending.map((p) => (
+                <li key={p} className="flex items-center gap-2 px-2.5 py-1 text-sm">
+                  <span className="min-w-0 flex-1 truncate font-mono text-xs" title={p}>{baseName(p)}</span>
+                  <button type="button" aria-label={`Remove ${baseName(p)}`} className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground" onClick={() => setPending((l) => l.filter((x) => x !== p))}>
+                    <X className="size-3.5" />
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
+          <div className="flex items-center gap-2">
+            <Button type="button" variant="outline" size="sm" onClick={() => addPending(false)}><FilePlus className="size-4" /> Add files</Button>
+            <Button type="button" variant="outline" size="sm" onClick={() => addPending(true)}><FolderPlus className="size-4" /> Add folder</Button>
+            {pending.length > 0 && <LocalOnlyCheck checked={localOnly} onChange={setLocalOnly} />}
+          </div>
         </Field>
 
         {error && <p className="text-sm text-destructive">{error}</p>}

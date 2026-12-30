@@ -6,6 +6,7 @@ use crate::sftp::{FileEntry, SftpManager};
 use crate::ssh::SshManager;
 use crate::sync;
 use crate::tunnel::{TunnelManager, TunnelSpec};
+use crate::vaultfiles;
 use base64::Engine;
 use sqlx::SqlitePool;
 use std::future::Future;
@@ -764,9 +765,133 @@ pub async fn upsert_entry(
 pub async fn delete_entry(app: AppHandle, state: State<'_, AppState>, id: String) -> R<()> {
     keychain::delete_secret(&keychain::entry_password(&id)).ok();
     keychain::delete_secret(&keychain::entry_totp(&id)).ok();
+    vaultfiles::delete_of_entry(&state.db, &vaultfiles::dir(&state.sync_base_path), &id).await.map_err(e)?;
     db::delete_entry(&state.db, &id).await.map_err(e)?;
     schedule_autosync(app, &state);
     Ok(())
+}
+
+// ----- File đính kèm của entry (vaultfiles.rs) -----
+
+#[derive(serde::Serialize)]
+pub struct EntryFile {
+    id: String,
+    path: String,
+    size: i64,
+    local_only: bool,
+    /// Nội dung đã có trên máy (false = sẽ tải từ repo đồng bộ khi mở).
+    available: bool,
+    updated_at: i64,
+}
+
+#[tauri::command]
+pub async fn entry_files(state: State<'_, AppState>, entry_id: String) -> R<Vec<EntryFile>> {
+    let dir = vaultfiles::dir(&state.sync_base_path);
+    let rows = db::list_vault_files(&state.db, &entry_id).await.map_err(e)?;
+    Ok(rows
+        .into_iter()
+        .map(|f| EntryFile {
+            available: vaultfiles::has_blob(&dir, &f.blob),
+            id: f.id,
+            path: f.path,
+            size: f.size,
+            local_only: f.local_only,
+            updated_at: f.updated_at,
+        })
+        .collect())
+}
+
+/// Số file của từng entry (biểu tượng kẹp giấy trong danh sách).
+#[tauri::command]
+pub async fn entry_file_counts(state: State<'_, AppState>) -> R<std::collections::HashMap<String, i64>> {
+    db::vault_file_counts(&state.db).await.map_err(e)
+}
+
+/// Thêm file / thư mục. Trùng tên mà chưa có `replace` → trả `conflicts`, không đổi gì.
+#[tauri::command]
+pub async fn entry_files_add(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    entry_id: String,
+    paths: Vec<String>,
+    local_only: bool,
+    replace: bool,
+) -> R<vaultfiles::AddResult> {
+    let dir = vaultfiles::dir(&state.sync_base_path);
+    let r = vaultfiles::add(&state.db, &dir, &entry_id, &paths, local_only, replace).await.map_err(e)?;
+    if r.added > 0 {
+        schedule_autosync(app, &state);
+    }
+    Ok(r)
+}
+
+#[tauri::command]
+pub async fn entry_file_replace(app: AppHandle, state: State<'_, AppState>, id: String, src: String) -> R<()> {
+    vaultfiles::replace(&state.db, &vaultfiles::dir(&state.sync_base_path), &id, &src).await.map_err(e)?;
+    schedule_autosync(app, &state);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn entry_file_delete(app: AppHandle, state: State<'_, AppState>, id: String) -> R<()> {
+    vaultfiles::delete(&state.db, &vaultfiles::dir(&state.sync_base_path), &id).await.map_err(e)?;
+    schedule_autosync(app, &state);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn entry_file_set_local(app: AppHandle, state: State<'_, AppState>, id: String, local_only: bool) -> R<()> {
+    // Tải nội dung về trước: sau khi các máy khác bỏ file, đây phải là bản dùng được.
+    read_entry_file(&state, &id).await?;
+    db::set_vault_file_local(&state.db, &id, local_only).await.map_err(e)?;
+    schedule_autosync(app, &state);
+    Ok(())
+}
+
+/// Nội dung đã giải mã; chưa có trên máy thì tải từ repo đồng bộ.
+async fn read_entry_file(state: &AppState, id: &str) -> R<(db::VaultFileRow, Vec<u8>)> {
+    let dir = vaultfiles::dir(&state.sync_base_path);
+    let f = db::get_vault_file(&state.db, id).await.map_err(e)?;
+    let key = vaultfiles::unwrap_key(&f.key, &f.blob).map_err(e)?;
+    if let Some(data) = vaultfiles::read_blob(&dir, &f.blob).map_err(e)? {
+        let plain = vaultfiles::decrypt_blob(&data, &f.blob, &key).map_err(e)?;
+        return Ok((f, plain));
+    }
+    let missing = |why: String| format!("\"{}\" has not been downloaded to this device yet: {why}", f.path);
+    ensure_sync_enabled().map_err(missing)?;
+    let (pat, owner, repo) = sync_creds().map_err(missing)?;
+    let data = sync::get_file(&pat, &owner, &repo, &f.blob)
+        .await
+        .map_err(|err| missing(err.to_string()))?
+        .ok_or_else(|| missing(format!("it is not in {owner}/{repo}.")))?;
+    let plain = vaultfiles::decrypt_blob(&data, &f.blob, &key).map_err(e)?;
+    vaultfiles::write_blob(&dir, &f.blob, &data).map_err(e)?;
+    Ok((f, plain))
+}
+
+/// Nội dung dạng chữ để xem / copy; None = file nhị phân.
+#[tauri::command]
+pub async fn entry_file_text(state: State<'_, AppState>, id: String) -> R<Option<String>> {
+    let (_, data) = read_entry_file(&state, &id).await?;
+    Ok(String::from_utf8(data).ok().filter(|s| !s.contains('\0')))
+}
+
+#[tauri::command]
+pub async fn entry_file_save(state: State<'_, AppState>, id: String, dest: String) -> R<()> {
+    let (_, data) = read_entry_file(&state, &id).await?;
+    vaultfiles::write_private(std::path::Path::new(&dest), &data).map_err(e)
+}
+
+/// Lưu mọi file vào một thư mục mới trong `dir`, giữ cấu trúc. Trả về đường dẫn thư mục đó.
+#[tauri::command]
+pub async fn entry_files_save_all(state: State<'_, AppState>, entry_id: String, dir: String) -> R<String> {
+    let entry = db::get_entry(&state.db, &entry_id).await.map_err(e)?;
+    let mut files = Vec::new();
+    for f in db::list_vault_files(&state.db, &entry_id).await.map_err(e)? {
+        files.push((f.path.clone(), read_entry_file(&state, &f.id).await?.1));
+    }
+    let root = vaultfiles::export_all(std::path::Path::new(&dir), &entry.title, &files).map_err(e)?;
+    Ok(root.to_string_lossy().into_owned())
 }
 
 /// Lấy mật khẩu của entry (để copy). Trả về chuỗi rỗng nếu chưa có.
@@ -815,6 +940,7 @@ pub async fn delete_vault_folder(app: AppHandle, state: State<'_, AppState>, pat
     for id in &ids {
         keychain::delete_secret(&keychain::entry_password(id)).ok();
         keychain::delete_secret(&keychain::entry_totp(id)).ok();
+        vaultfiles::delete_of_entry(&state.db, &vaultfiles::dir(&state.sync_base_path), id).await.map_err(e)?;
         db::delete_entry(&state.db, id).await.map_err(e)?;
     }
     db::delete_vault_folder(&state.db, &path).await.map_err(e)?;
@@ -2055,7 +2181,63 @@ async fn build_vault(db: &SqlitePool) -> anyhow::Result<sync::Vault> {
         db_connections: Some(db_connections),
         db_groups: Some(db_groups),
         db_secrets: Some(db_secrets),
+        files: vaultfiles::to_sync(db).await?,
     })
+}
+
+/// Đẩy nội dung các file chưa có trên repo. Luôn gọi TRƯỚC khi đẩy vault: vault trên cloud
+/// không được nhắc tới file chưa có nội dung. Từng file xong là ghi nhận ngay, bị ngắt giữa
+/// chừng thì lần sau làm tiếp.
+async fn upload_files(
+    db: &SqlitePool,
+    base_path: &std::path::Path,
+    (pat, owner, repo): (&str, &str, &str),
+    vault: &sync::Vault,
+    remote: Option<&sync::Vault>,
+) -> anyhow::Result<()> {
+    let Some(files) = vault.files.as_ref().filter(|f| !f.is_empty()) else { return Ok(()) };
+    let target = format!("{owner}/{repo}");
+    let dir = vaultfiles::dir(base_path);
+    let mut done: std::collections::HashSet<String> =
+        remote.iter().flat_map(|v| v.files.iter().flatten()).map(|f| f.blob.clone()).collect();
+    done.extend(
+        db::list_synced_vault_files(db)
+            .await?
+            .into_iter()
+            .filter(|f| f.uploaded_to.as_deref() == Some(&target))
+            .map(|f| f.blob),
+    );
+    for f in files.iter().filter(|f| !done.contains(&f.blob)) {
+        // Không có trên máy này (chưa kịp tải về) → máy đã thêm nó là bên đẩy lên.
+        let Some(data) = vaultfiles::read_blob(&dir, &f.blob)? else { continue };
+        sync::put_file(pat, owner, repo, &f.blob, &data).await?;
+        db::set_vault_file_uploaded(db, &f.blob, &target).await?;
+    }
+    Ok(())
+}
+
+/// Tải sẵn các file mới từ máy khác để dùng được khi không có mạng. Lỗi thì thôi: mở file sẽ
+/// tải lại.
+async fn fetch_missing_files(db: &SqlitePool, base_path: &std::path::Path, pat: &str, owner: &str, repo: &str) -> anyhow::Result<()> {
+    let dir = vaultfiles::dir(base_path);
+    for f in db::list_synced_vault_files(db).await? {
+        if vaultfiles::has_blob(&dir, &f.blob) {
+            continue;
+        }
+        if let Some(data) = sync::get_file(pat, owner, repo, &f.blob).await? {
+            vaultfiles::decrypt_blob(&data, &f.blob, &vaultfiles::unwrap_key(&f.key, &f.blob)?)?;
+            vaultfiles::write_blob(&dir, &f.blob, &data)?;
+            db::set_vault_file_uploaded(db, &f.blob, &format!("{owner}/{repo}")).await?;
+        }
+    }
+    Ok(())
+}
+fn spawn_fetch_files(db: &SqlitePool, base_path: &std::path::Path, pat: &str, owner: &str, repo: &str) {
+    let (db, base) = (db.clone(), base_path.to_path_buf());
+    let (pat, owner, repo) = (pat.to_string(), owner.to_string(), repo.to_string());
+    tokio::spawn(async move {
+        let _ = fetch_missing_files(&db, &base, &pat, &owner, &repo).await;
+    });
 }
 
 fn encode_vault(vault: &sync::Vault, master: &str) -> anyhow::Result<String> {
@@ -2114,6 +2296,17 @@ async fn apply_vault(
     vault: &sync::Vault,
     prev_secret_keys: &std::collections::HashSet<String>,
 ) -> anyhow::Result<()> {
+    // Bọc khoá file trước khi đụng vào DB: keychain lỗi thì chưa có gì thay đổi.
+    let files = match &vault.files {
+        Some(fs) => {
+            let mut out = fs.clone();
+            for f in &mut out {
+                f.key = vaultfiles::wrap_key(&f.key, &f.blob)?;
+            }
+            Some(out)
+        }
+        None => None,
+    };
     db::import_all(
         db, &vault.hosts, &vault.groups, &vault.keys, &vault.tunnels,
         &vault.entries, &vault.folders, &vault.buckets,
@@ -2122,6 +2315,9 @@ async fn apply_vault(
     // Dữ liệu database: vault thiếu trường (bản cũ ghi / bản lịch sử cũ) → giữ nguyên trên máy.
     if let Some(conns) = &vault.db_connections {
         db::import_db_connections(db, conns, vault.db_groups.as_deref().unwrap_or_default()).await?;
+    }
+    if let Some(files) = &files {
+        db::import_vault_files(db, files).await?;
     }
     let keep = |k: &str| {
         vault.secrets.contains_key(k)
@@ -2153,7 +2349,8 @@ async fn replace_local(
     backup_local(base_path, master, &local, reason)?;
     let prev: std::collections::HashSet<String> =
         local.secrets.keys().chain(local.db_secrets.iter().flat_map(|m| m.keys())).cloned().collect();
-    apply_vault(db, vault, &prev).await
+    apply_vault(db, vault, &prev).await?;
+    vaultfiles::tidy(db, &vaultfiles::dir(base_path)).await
 }
 
 fn guard_err(direction: &str, details: &str) -> anyhow::Error {
@@ -2172,6 +2369,7 @@ async fn do_push(
 ) -> anyhow::Result<PushOutcome> {
     let local = build_vault(db).await?;
     let Some((content_b64, remote_sha)) = sync::get_vault(pat, owner, repo).await? else {
+        upload_files(db, base_path, (pat, owner, repo), &local, None).await?;
         let content = encode_vault(&local, master)?;
         let new_sha = sync::put_vault(pat, owner, repo, &content, None, "Termez vault update").await?;
         save_base(base_path, master, &local);
@@ -2181,6 +2379,8 @@ async fn do_push(
     let remote = decode_vault(&content_b64, master)?;
     let out = if get_last_sha(base_path)?.as_deref() == Some(remote_sha.as_str()) {
         // Remote chưa đổi từ lần sync trước của thư mục này → đẩy local.
+        let mut local = local;
+        sync::fill_files(&mut local, &remote.files);
         local
     } else {
         // Remote đã đổi → merge; merge có thể xoá dữ liệu trên máy → chặn trước.
@@ -2193,6 +2393,7 @@ async fn do_push(
         }
         if merged != local {
             replace_local(db, base_path, master, &merged, "before-merge").await?;
+            spawn_fetch_files(db, base_path, pat, owner, repo);
         }
         merged
     };
@@ -2201,6 +2402,7 @@ async fn do_push(
             return Err(guard_err("push", &loss));
         }
     }
+    upload_files(db, base_path, (pat, owner, repo), &out, Some(&remote)).await?;
     let content = encode_vault(&out, master)?;
     let new_sha = sync::put_vault(pat, owner, repo, &content, Some(remote_sha), "Termez vault update").await?;
     save_base(base_path, master, &out);
@@ -2236,6 +2438,7 @@ async fn do_pull(
     }
     if merged != local {
         replace_local(db, base_path, master, &merged, "before-pull").await?;
+        spawn_fetch_files(db, base_path, pat, owner, repo);
     }
 
     if merged != remote {
@@ -2245,6 +2448,7 @@ async fn do_pull(
                 return Err(guard_err("push", &loss));
             }
         }
+        upload_files(db, base_path, (pat, owner, repo), &merged, Some(&remote)).await?;
         let content = encode_vault(&merged, master)?;
         match sync::put_vault(pat, owner, repo, &content, Some(remote_sha.clone()), "Termez vault merge").await {
             Ok(new_sha) => {
@@ -2370,6 +2574,7 @@ pub async fn sync_resolve_conflict(app: AppHandle, state: State<'_, AppState>, c
     let remote = sync::get_vault(&pat, &owner, &repo).await.map_err(e)?;
     if choice == "local" {
         let local = build_vault(&state.db).await.map_err(e)?;
+        upload_files(&state.db, base, (&pat, &owner, &repo), &local, None).await.map_err(e)?;
         let content = encode_vault(&local, &master).map_err(e)?;
         let new_sha = sync::put_vault(&pat, &owner, &repo, &content, remote.map(|r| r.1), "Termez vault update (kept this device)")
             .await
@@ -2383,6 +2588,7 @@ pub async fn sync_resolve_conflict(app: AppHandle, state: State<'_, AppState>, c
         let (content_b64, remote_sha) = remote.ok_or_else(|| "No vault in the repo".to_string())?;
         let vault = decode_vault(&content_b64, &master).map_err(e)?;
         replace_local(&state.db, base, &master, &vault, "before-use-cloud").await.map_err(e)?;
+        spawn_fetch_files(&state.db, base, &pat, &owner, &repo);
         save_base(base, &master, &vault);
         set_last_sha(base, &remote_sha).map_err(e)?;
         state.sync_paused.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -2456,6 +2662,7 @@ pub async fn sync_pull(state: State<'_, AppState>, master: String) -> R<String> 
     };
     let vault = decode_vault(&content_b64, &master).map_err(e)?;
     replace_local(&state.db, &state.sync_base_path, &master, &vault, "before-restore").await.map_err(e)?;
+    spawn_fetch_files(&state.db, &state.sync_base_path, &pat, &owner, &repo);
     set_last_sha(&state.sync_base_path, &sha).map_err(e)?;
     save_base(&state.sync_base_path, &master, &vault);
     state.dirty.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -2503,9 +2710,13 @@ pub async fn sync_restore_version(
     let master = sync_master(master)?;
     let (pat, owner, repo) = sync_creds()?;
     let b64 = sync::get_vault_at(&pat, &owner, &repo, &commit).await.map_err(e)?;
-    let vault = decode_vault(&b64, &master).map_err(e)?;
+    let mut vault = decode_vault(&b64, &master).map_err(e)?;
+    // Phiên bản từ trước khi có file đính kèm → giữ file của các entry còn tồn tại.
+    sync::fill_files(&mut vault, &vaultfiles::to_sync(&state.db).await.map_err(e)?);
     let base = &state.sync_base_path;
     replace_local(&state.db, base, &master, &vault, "before-version-restore").await.map_err(e)?;
+    spawn_fetch_files(&state.db, base, &pat, &owner, &repo);
+    upload_files(&state.db, base, (&pat, &owner, &repo), &vault, None).await.map_err(e)?;
     let current = sync::get_vault(&pat, &owner, &repo).await.map_err(e)?.map(|c| c.1);
     let short = &commit[..commit.len().min(8)];
     let content = encode_vault(&vault, &master).map_err(e)?;
@@ -3179,5 +3390,83 @@ mod sync_guard_tests {
         do_pull(&a, MASTER, "pat", "me", &repo, &a_base, false).await.unwrap();
         assert_eq!(db::list_hosts(&a).await.unwrap().len(), 3);
         assert!(a_base.with_file_name("backups").read_dir().unwrap().count() >= 1, "có bản sao lưu trước khi áp");
+    }
+
+    /// File đính kèm: nội dung đi riêng (mã hoá), bản cũ ghi đè vault không làm mất, file
+    /// chỉ-trên-máy không bao giờ rời máy, xoá thật thì lan sang máy khác.
+    #[tokio::test]
+    async fn entry_files_sync_between_devices() {
+        mock_github();
+        let repo = repo();
+        let id = format!("synctest-{}", uuid::Uuid::new_v4());
+        let _cleanup = SecretCleanup(vec![keychain::entry_password(&id), keychain::entry_totp(&id)]);
+        let (a, a_base) = instance(&["h1"]).await;
+        let input: VaultEntryInput = serde_json::from_value(serde_json::json!({ "title": "AWS" })).unwrap();
+        db::upsert_entry(&a, &input, &id, false).await.unwrap();
+        let src = a_base.with_file_name("prod.pem");
+        let secret = a_base.with_file_name("root.pem");
+        std::fs::write(&src, b"PRIVATE-KEY-A").unwrap();
+        std::fs::write(&secret, b"NEVER-LEAVES").unwrap();
+        let a_dir = vaultfiles::dir(&a_base);
+        let p = |x: &std::path::Path| vec![x.to_string_lossy().into_owned()];
+        vaultfiles::add(&a, &a_dir, &id, &p(&src), false, false).await.unwrap();
+        vaultfiles::add(&a, &a_dir, &id, &p(&secret), true, false).await.unwrap();
+        do_push(&a, MASTER, "pat", "me", &repo, &a_base, false).await.unwrap();
+
+        let on_repo = |repo: String| {
+            let g = FILES.lock().unwrap();
+            g.as_ref().unwrap().keys().filter(|k| k.contains(&format!("/{repo}/contents/files/"))).count()
+        };
+        assert_eq!(on_repo(repo.clone()), 1, "chỉ file đồng bộ được đẩy lên");
+        let get = |repo: String| async move {
+            let (b64, sha) = sync::get_vault("pat", "me", &repo).await.unwrap().unwrap();
+            (decode_vault(&b64, MASTER).unwrap(), sha)
+        };
+        let (v, _) = get(repo.clone()).await;
+        assert_eq!(v.files.as_ref().map(Vec::len), Some(1));
+
+        // Đẩy lại khi không đổi file: không tạo thêm gì trên repo.
+        do_push(&a, MASTER, "pat", "me", &repo, &a_base, false).await.unwrap();
+        assert_eq!(on_repo(repo.clone()), 1);
+
+        // Máy B kéo về, tải nội dung, đọc được.
+        let (b, b_base) = instance(&[]).await;
+        let b_dir = vaultfiles::dir(&b_base);
+        do_pull(&b, MASTER, "pat", "me", &repo, &b_base, false).await.unwrap();
+        fetch_missing_files(&b, &b_base, "pat", "me", &repo).await.unwrap();
+        let f = db::list_vault_files(&b, &id).await.unwrap().remove(0);
+        let read = |dir: &std::path::Path, f: &db::VaultFileRow| {
+            let key = vaultfiles::unwrap_key(&f.key, &f.blob).unwrap();
+            vaultfiles::decrypt_blob(&vaultfiles::read_blob(dir, &f.blob).unwrap().unwrap(), &f.blob, &key).unwrap()
+        };
+        assert_eq!(read(&b_dir, &f), b"PRIVATE-KEY-A");
+
+        // Bản cũ ghi đè vault (không có trường files) → B giữ nguyên và đẩy lại danh sách.
+        let (mut old, sha) = get(repo.clone()).await;
+        old.files = None;
+        old.hosts.push(host("from-old-client"));
+        sync::put_vault("pat", "me", &repo, &encode_vault(&old, MASTER).unwrap(), Some(sha), "old").await.unwrap();
+        do_pull(&b, MASTER, "pat", "me", &repo, &b_base, false).await.unwrap();
+        assert_eq!(db::list_vault_files(&b, &id).await.unwrap().len(), 1);
+        assert_eq!(get(repo.clone()).await.0.files.as_ref().map(Vec::len), Some(1));
+
+        // B thay nội dung → A nhận bản mới; file chỉ-trên-máy của A còn nguyên.
+        let newer = b_base.with_file_name("new.pem");
+        std::fs::write(&newer, b"PRIVATE-KEY-B").unwrap();
+        vaultfiles::replace(&b, &b_dir, &f.id, &newer.to_string_lossy()).await.unwrap();
+        do_push(&b, MASTER, "pat", "me", &repo, &b_base, false).await.unwrap();
+        do_pull(&a, MASTER, "pat", "me", &repo, &a_base, false).await.unwrap();
+        fetch_missing_files(&a, &a_base, "pat", "me", &repo).await.unwrap();
+        let on_a = db::list_vault_files(&a, &id).await.unwrap();
+        assert_eq!(on_a.iter().map(|f| (f.path.as_str(), f.local_only)).collect::<Vec<_>>(), [("prod.pem", false), ("root.pem", true)]);
+        assert_eq!(read(&a_dir, &on_a[0]), b"PRIVATE-KEY-B");
+        assert_eq!(read(&a_dir, &on_a[1]), b"NEVER-LEAVES");
+
+        // A chuyển sang "chỉ trên máy này" → B mất file, A còn.
+        db::set_vault_file_local(&a, &on_a[0].id, true).await.unwrap();
+        do_push(&a, MASTER, "pat", "me", &repo, &a_base, false).await.unwrap();
+        do_pull(&b, MASTER, "pat", "me", &repo, &b_base, false).await.unwrap();
+        assert!(db::list_vault_files(&b, &id).await.unwrap().is_empty());
+        assert_eq!(db::list_vault_files(&a, &id).await.unwrap().len(), 2);
     }
 }

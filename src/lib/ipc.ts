@@ -77,6 +77,18 @@ export interface VaultEntry {
   updated_at: number;
 }
 
+/** File đính kèm của một entry. */
+export interface EntryFile {
+  id: string;
+  /** Đường dẫn tương đối, dùng "/". */
+  path: string;
+  size: number;
+  local_only: boolean;
+  /** false = nội dung chưa tải về máy này. */
+  available: boolean;
+  updated_at: number;
+}
+
 export interface VaultEntryInput {
   id?: string | null;
   title: string;
@@ -263,6 +275,8 @@ export interface VaultSummary {
   secrets: number;
   /** 0 với bản lịch sử từ trước v0.4.0 (chưa đồng bộ database). */
   db_connections: number;
+  /** File đính kèm (0 với bản trước v0.4.4). */
+  files: number;
   host_labels: string[];
 }
 
@@ -458,6 +472,16 @@ export const api = {
   getEntries: () => invoke<VaultEntry[]>("get_entries"),
   upsertEntry: (input: VaultEntryInput) => invoke<VaultEntry>("upsert_entry", { input }),
   deleteEntry: (id: string) => invoke<void>("delete_entry", { id }),
+  entryFiles: (entryId: string) => invoke<EntryFile[]>("entry_files", { entryId }),
+  entryFileCounts: () => invoke<Record<string, number>>("entry_file_counts"),
+  entryFilesAdd: (entryId: string, paths: string[], localOnly: boolean, replace: boolean) =>
+    invoke<{ added: number; skipped: string[]; conflicts: string[] }>("entry_files_add", { entryId, paths, localOnly, replace }),
+  entryFileReplace: (id: string, src: string) => invoke<void>("entry_file_replace", { id, src }),
+  entryFileDelete: (id: string) => invoke<void>("entry_file_delete", { id }),
+  entryFileSetLocal: (id: string, localOnly: boolean) => invoke<void>("entry_file_set_local", { id, localOnly }),
+  entryFileText: (id: string) => invoke<string | null>("entry_file_text", { id }),
+  entryFileSave: (id: string, dest: string) => invoke<void>("entry_file_save", { id, dest }),
+  entryFilesSaveAll: (entryId: string, dir: string) => invoke<string>("entry_files_save_all", { entryId, dir }),
   entryPassword: (id: string) => invoke<string>("entry_password", { id }),
   entryTotpCode: (id: string) =>
     invoke<{ code: string; remaining: number }>("entry_totp_code", { id }),

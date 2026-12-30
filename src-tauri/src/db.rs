@@ -253,6 +253,19 @@ async fn migrate(pool: &SqlitePool) -> anyhow::Result<()> {
             name        TEXT NOT NULL,
             created_at  INTEGER NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS vault_files (
+            id          TEXT PRIMARY KEY,
+            entry_id    TEXT NOT NULL,
+            path        TEXT NOT NULL,
+            size        INTEGER NOT NULL,
+            blob        TEXT NOT NULL,
+            key         TEXT NOT NULL,
+            local_only  INTEGER NOT NULL DEFAULT 0,
+            uploaded_to TEXT,
+            created_at  INTEGER NOT NULL,
+            updated_at  INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS ix_vault_files_entry ON vault_files(entry_id);
         "#,
     )
     .execute(pool)
@@ -650,6 +663,168 @@ pub async fn delete_entry(pool: &SqlitePool, id: &str) -> anyhow::Result<()> {
         .bind(id)
         .execute(pool)
         .await?;
+    Ok(())
+}
+
+// ----- File đính kèm của entry (nội dung mã hoá nằm ngoài DB, xem vaultfiles.rs) -----
+
+/// Bản ghi đồng bộ của một file. `key` = khoá của blob (vault đã mã hoá bằng master).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VaultFile {
+    pub id: String,
+    pub entry_id: String,
+    pub path: String,
+    pub size: i64,
+    pub blob: String,
+    pub key: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// Dòng trong SQLite: `key` đã được bọc bằng khoá thiết bị.
+#[derive(Debug, Clone, FromRow)]
+pub struct VaultFileRow {
+    pub id: String,
+    pub entry_id: String,
+    pub path: String,
+    pub size: i64,
+    pub blob: String,
+    pub key: String,
+    pub local_only: bool,
+    /// "owner/repo" đã có blob này (đổi repo đồng bộ thì phải đẩy lại).
+    pub uploaded_to: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+pub async fn list_vault_files(pool: &SqlitePool, entry_id: &str) -> anyhow::Result<Vec<VaultFileRow>> {
+    Ok(sqlx::query_as("SELECT * FROM vault_files WHERE entry_id = ? ORDER BY path COLLATE NOCASE, id")
+        .bind(entry_id)
+        .fetch_all(pool)
+        .await?)
+}
+
+/// File được đồng bộ: không phải "chỉ trên máy này" và entry vẫn còn.
+pub async fn list_synced_vault_files(pool: &SqlitePool) -> anyhow::Result<Vec<VaultFileRow>> {
+    Ok(sqlx::query_as(
+        "SELECT * FROM vault_files WHERE local_only = 0 AND entry_id IN (SELECT id FROM vault_entries) ORDER BY id",
+    )
+    .fetch_all(pool)
+    .await?)
+}
+
+pub async fn get_vault_file(pool: &SqlitePool, id: &str) -> anyhow::Result<VaultFileRow> {
+    sqlx::query_as("SELECT * FROM vault_files WHERE id = ?")
+        .bind(id)
+        .fetch_optional(pool)
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("This file no longer exists."))
+}
+
+pub async fn vault_file_counts(pool: &SqlitePool) -> anyhow::Result<std::collections::HashMap<String, i64>> {
+    let rows: Vec<(String, i64)> =
+        sqlx::query_as("SELECT entry_id, COUNT(*) FROM vault_files GROUP BY entry_id").fetch_all(pool).await?;
+    Ok(rows.into_iter().collect())
+}
+
+pub async fn vault_file_blobs(pool: &SqlitePool) -> anyhow::Result<std::collections::HashSet<String>> {
+    let rows: Vec<(String,)> = sqlx::query_as("SELECT blob FROM vault_files").fetch_all(pool).await?;
+    Ok(rows.into_iter().map(|(b,)| b).collect())
+}
+
+pub async fn insert_vault_file(
+    pool: &SqlitePool,
+    entry_id: &str,
+    path: &str,
+    size: i64,
+    blob: &str,
+    key: &str,
+    local_only: bool,
+) -> anyhow::Result<()> {
+    let ts = now();
+    sqlx::query(
+        "INSERT INTO vault_files (id, entry_id, path, size, blob, key, local_only, created_at, updated_at) \
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(uuid::Uuid::new_v4().to_string())
+    .bind(entry_id)
+    .bind(path)
+    .bind(size)
+    .bind(blob)
+    .bind(key)
+    .bind(local_only)
+    .bind(ts)
+    .bind(ts)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn set_vault_file_content(pool: &SqlitePool, id: &str, size: i64, blob: &str, key: &str) -> anyhow::Result<()> {
+    sqlx::query("UPDATE vault_files SET size = ?, blob = ?, key = ?, uploaded_to = NULL, updated_at = ? WHERE id = ?")
+        .bind(size)
+        .bind(blob)
+        .bind(key)
+        .bind(now())
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Đổi giữa đồng bộ / chỉ trên máy này. Bản ghi nhận id MỚI: với các máy khác đây là một lần
+/// xoá (hoặc thêm), và merge không bao giờ mang về bản ghi trùng id với bản chỉ-trên-máy.
+/// Trả về id hiện hành.
+pub async fn set_vault_file_local(pool: &SqlitePool, id: &str, local_only: bool) -> anyhow::Result<String> {
+    let new_id = uuid::Uuid::new_v4().to_string();
+    let r = sqlx::query("UPDATE vault_files SET id = ?, local_only = ?, updated_at = ? WHERE id = ? AND local_only <> ?")
+        .bind(&new_id)
+        .bind(local_only)
+        .bind(now())
+        .bind(id)
+        .bind(local_only)
+        .execute(pool)
+        .await?;
+    Ok(if r.rows_affected() > 0 { new_id } else { id.to_string() })
+}
+
+pub async fn set_vault_file_uploaded(pool: &SqlitePool, blob: &str, repo: &str) -> anyhow::Result<()> {
+    sqlx::query("UPDATE vault_files SET uploaded_to = ? WHERE blob = ?").bind(repo).bind(blob).execute(pool).await?;
+    Ok(())
+}
+
+pub async fn delete_vault_file(pool: &SqlitePool, id: &str) -> anyhow::Result<()> {
+    sqlx::query("DELETE FROM vault_files WHERE id = ?").bind(id).execute(pool).await?;
+    Ok(())
+}
+
+/// Thay toàn bộ file ĐỒNG BỘ bằng danh sách từ vault (`key` đã bọc). File chỉ-trên-máy giữ
+/// nguyên, kể cả khi entry bị xoá từ máy khác: đó có thể là bản duy nhất của một key, và sẽ
+/// hiện lại nếu entry được khôi phục.
+pub async fn import_vault_files(pool: &SqlitePool, files: &[VaultFile]) -> anyhow::Result<()> {
+    let mut tx = pool.begin().await?;
+    let up: Vec<(String, String)> =
+        sqlx::query_as("SELECT blob, uploaded_to FROM vault_files WHERE uploaded_to IS NOT NULL").fetch_all(&mut *tx).await?;
+    let up: std::collections::HashMap<_, _> = up.into_iter().collect();
+    sqlx::query("DELETE FROM vault_files WHERE local_only = 0").execute(&mut *tx).await?;
+    for f in files {
+        sqlx::query(
+            "INSERT INTO vault_files (id, entry_id, path, size, blob, key, local_only, uploaded_to, created_at, updated_at) \
+             VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?)",
+        )
+        .bind(&f.id)
+        .bind(&f.entry_id)
+        .bind(&f.path)
+        .bind(f.size)
+        .bind(&f.blob)
+        .bind(&f.key)
+        .bind(up.get(&f.blob))
+        .bind(f.created_at)
+        .bind(f.updated_at)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
     Ok(())
 }
 

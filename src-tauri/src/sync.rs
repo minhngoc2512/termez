@@ -2,7 +2,7 @@
 //! XChaCha20-Poly1305) bằng master password → đẩy `vault.enc` lên repo GitHub private.
 //! GitHub chỉ thấy ciphertext; cần master password mới giải mã được (zero-knowledge).
 
-use crate::db::{DbConnection, DbGroup, Group, Host, SshKey, StorageBucket, Tunnel, VaultEntry};
+use crate::db::{DbConnection, DbGroup, Group, Host, SshKey, StorageBucket, Tunnel, VaultEntry, VaultFile};
 use argon2::Argon2;
 use chacha20poly1305::aead::Aead;
 use chacha20poly1305::{KeyInit, XChaCha20Poly1305, XNonce};
@@ -40,6 +40,10 @@ pub struct Vault {
     /// Mật khẩu / key JSON của kết nối database (`dbpass:<id>` → giá trị).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub db_secrets: Option<HashMap<String, String>>,
+    /// File đính kèm của entry (từ v0.4.4): chỉ thông tin + khoá; nội dung mã hoá là các file
+    /// riêng trên repo (`files/<blob>.enc`). `Option` với cùng lý do như `db_connections`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub files: Option<Vec<VaultFile>>,
 }
 
 // ---------- Crypto ----------
@@ -134,6 +138,14 @@ impl Record for StorageBucket {
     }
 }
 impl Record for DbConnection {
+    fn rid(&self) -> &str {
+        &self.id
+    }
+    fn ts(&self) -> i64 {
+        self.updated_at
+    }
+}
+impl Record for VaultFile {
     fn rid(&self) -> &str {
         &self.id
     }
@@ -298,7 +310,7 @@ fn merge_secrets(
 /// để bỏ qua, nhưng vẫn thu thập sẵn cho tương lai.
 pub fn merge_vaults(base: &Vault, local: &Vault, remote: &Vault) -> Vault {
     let mut conflicts = Vec::new();
-    Vault {
+    let mut out = Vault {
         version: local.version.max(remote.version).max(1),
         hosts: merge_vec(&base.hosts, &local.hosts, &remote.hosts, &mut conflicts),
         groups: merge_vec(&base.groups, &local.groups, &remote.groups, &mut conflicts),
@@ -311,6 +323,48 @@ pub fn merge_vaults(base: &Vault, local: &Vault, remote: &Vault) -> Vault {
         db_connections: merge_opt(&base.db_connections, &local.db_connections, &remote.db_connections, &mut conflicts),
         db_groups: merge_opt(&base.db_groups, &local.db_groups, &remote.db_groups, &mut conflicts),
         db_secrets: merge_opt_secrets(&base.db_secrets, &local.db_secrets, &remote.db_secrets),
+        files: merge_opt(&base.files, &local.files, &remote.files, &mut conflicts),
+    };
+    settle_files(base, local, remote, &mut out);
+    out
+}
+
+/// File mà entry đã bị xoá ở một phía: file cũ thì bỏ theo entry; nhưng nếu phía kia vừa thêm /
+/// thay file sau lần đồng bộ trước thì giữ lại cả entry — không để mất một key mới thêm.
+fn settle_files(base: &Vault, local: &Vault, remote: &Vault, out: &mut Vault) {
+    let Some(files) = out.files.take() else { return };
+    let mut kept = Vec::with_capacity(files.len());
+    for f in files {
+        if out.entries.iter().any(|e| e.id == f.entry_id) {
+            kept.push(f);
+            continue;
+        }
+        if base.files.iter().flatten().any(|b| *b == f) {
+            continue;
+        }
+        let Some((side, entry)) =
+            [local, remote].into_iter().find_map(|v| v.entries.iter().find(|e| e.id == f.entry_id).map(|e| (v, e)))
+        else {
+            continue;
+        };
+        out.entries.push(entry.clone());
+        for acc in [crate::keychain::entry_password(&f.entry_id), crate::keychain::entry_totp(&f.entry_id)] {
+            if let Some(v) = side.secrets.get(&acc) {
+                out.secrets.insert(acc, v.clone());
+            }
+        }
+        kept.push(f);
+    }
+    out.files = Some(kept);
+}
+
+/// Vault thiếu trường `files` (bản cũ ghi) sắp được đẩy lên → điền từ nguồn khác để không làm
+/// rơi danh sách file trên cloud. Chỉ lấy file của entry còn trong vault.
+pub fn fill_files(vault: &mut Vault, from: &Option<Vec<VaultFile>>) {
+    if vault.files.is_none() {
+        let has = |id: &str| vault.entries.iter().any(|e| e.id == id);
+        let files = from.as_ref().map(|fs| fs.iter().filter(|f| has(&f.entry_id)).cloned().collect());
+        vault.files = files;
     }
 }
 
@@ -326,6 +380,8 @@ pub fn mass_loss(before: &Vault, after: &Vault) -> Option<String> {
         ("vault entries", before.entries.len(), after.entries.len()),
         ("vault folders", before.folders.len(), after.folders.len()),
         ("storage connections", before.buckets.len(), after.buckets.len()),
+        // File đính kèm không tính: xoá một entry là mất cả loạt file của nó, chuyện bình thường;
+        // nội dung vẫn còn trên repo và trong thùng rác của máy.
         // Thiếu trường (vault của bản cũ) = không đổi → không tính là mất.
         ("database connections", opt_len(&before.db_connections), after.db_connections.as_ref().map_or(opt_len(&before.db_connections), Vec::len)),
     ];
@@ -353,6 +409,7 @@ pub struct VaultSummary {
     pub buckets: usize,
     pub secrets: usize,
     pub db_connections: usize,
+    pub files: usize,
     pub host_labels: Vec<String>,
 }
 
@@ -370,6 +427,7 @@ impl Vault {
             buckets: self.buckets.len(),
             secrets: self.secrets.len() + self.db_secrets.as_ref().map_or(0, HashMap::len),
             db_connections: opt_len(&self.db_connections),
+            files: opt_len(&self.files),
             host_labels,
         }
     }
@@ -409,7 +467,40 @@ pub async fn get_vault(
     owner: &str,
     repo: &str,
 ) -> anyhow::Result<Option<(String, String)>> {
-    let url = format!("{}/repos/{owner}/{repo}/contents/{VAULT_PATH}", api_base());
+    let Some(sha) = file_sha(pat, owner, repo, VAULT_PATH).await? else { return Ok(None) };
+    let content = get_blob(pat, owner, repo, &sha).await?;
+    Ok(Some((content, sha)))
+}
+
+/// Đường dẫn trên repo của nội dung một file đính kèm.
+pub fn file_path(blob: &str) -> String {
+    format!("files/{blob}.enc")
+}
+
+/// Tải bản mã của một file đính kèm (None = repo không có).
+pub async fn get_file(pat: &str, owner: &str, repo: &str, blob: &str) -> anyhow::Result<Option<Vec<u8>>> {
+    use base64::Engine;
+    let Some(sha) = file_sha(pat, owner, repo, &file_path(blob)).await? else { return Ok(None) };
+    let b64 = get_blob(pat, owner, repo, &sha).await?;
+    Ok(Some(base64::engine::general_purpose::STANDARD.decode(b64)?))
+}
+
+/// Đẩy bản mã của một file đính kèm. Blob không bao giờ đổi nên đã có sẵn trên repo = xong.
+pub async fn put_file(pat: &str, owner: &str, repo: &str, blob: &str, data: &[u8]) -> anyhow::Result<()> {
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(data);
+    match put_path(pat, owner, repo, &file_path(blob), &b64, None, "Termez vault file").await {
+        Ok(_) => Ok(()),
+        // Lần trước đẩy xong nhưng bị ngắt trước khi kịp ghi nhận.
+        Err(err) => match file_sha(pat, owner, repo, &file_path(blob)).await {
+            Ok(Some(_)) => Ok(()),
+            _ => Err(err),
+        },
+    }
+}
+
+async fn file_sha(pat: &str, owner: &str, repo: &str, path: &str) -> anyhow::Result<Option<String>> {
+    let url = format!("{}/repos/{owner}/{repo}/contents/{path}", api_base());
     let resp = client()
         .get(&url)
         .header("Authorization", format!("Bearer {pat}"))
@@ -425,9 +516,7 @@ pub async fn get_vault(
         anyhow::bail!("GitHub GET lỗi {}: {}", s, resp.text().await.unwrap_or_default());
     }
     let j: serde_json::Value = resp.json().await?;
-    let sha = j["sha"].as_str().unwrap_or("").to_string();
-    let content = get_blob(pat, owner, repo, &sha).await?;
-    Ok(Some((content, sha)))
+    Ok(Some(j["sha"].as_str().unwrap_or("").to_string()))
 }
 
 /// Đọc nội dung vault theo blob sha (base64).
@@ -455,7 +544,19 @@ pub async fn put_vault(
     sha: Option<String>,
     message: &str,
 ) -> anyhow::Result<String> {
-    let url = format!("{}/repos/{owner}/{repo}/contents/{VAULT_PATH}", api_base());
+    put_path(pat, owner, repo, VAULT_PATH, content_b64, sha, message).await
+}
+
+async fn put_path(
+    pat: &str,
+    owner: &str,
+    repo: &str,
+    path: &str,
+    content_b64: &str,
+    sha: Option<String>,
+    message: &str,
+) -> anyhow::Result<String> {
+    let url = format!("{}/repos/{owner}/{repo}/contents/{path}", api_base());
     let mut body = serde_json::json!({ "message": message, "content": content_b64 });
     if let Some(s) = sha {
         body["sha"] = serde_json::Value::String(s);
@@ -635,6 +736,58 @@ mod tests {
         let three = Vault { db_connections: Some((0..3).map(|i| dbc(&i.to_string(), "x", 0)).collect()), ..Default::default() };
         assert!(mass_loss(&three, &Vault { db_connections: Some(vec![]), ..Default::default() }).is_some());
         assert!(mass_loss(&three, &Vault::default()).is_none());
+    }
+
+    fn vf(id: &str, entry: &str, blob: &str) -> VaultFile {
+        VaultFile {
+            id: id.into(),
+            entry_id: entry.into(),
+            path: "k.pem".into(),
+            size: 1,
+            blob: blob.into(),
+            key: "k".into(),
+            created_at: 1,
+            updated_at: 1,
+        }
+    }
+    fn ent(id: &str) -> VaultEntry {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "title": id, "has_totp": 0, "created_at": 1, "updated_at": 1
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn files_survive_old_clients_and_follow_entry_deletion() {
+        let v = |entries: Vec<VaultEntry>, files: Option<Vec<VaultFile>>| Vault { entries, files, ..Default::default() };
+        let base = v(vec![ent("a"), ent("b")], Some(vec![vf("1", "a", "x"), vf("2", "b", "y")]));
+        assert!(!serde_json::to_string(&Vault::default()).unwrap().contains("files"));
+
+        // Bản cũ ghi vault: thiếu trường → giữ nguyên.
+        let old = v(vec![ent("a"), ent("b")], None);
+        assert!(merge_vaults(&base, &base, &old).files == base.files);
+        // Bản cũ xoá entry b → file của b đi theo.
+        let old = v(vec![ent("a")], None);
+        assert_eq!(merge_vaults(&base, &base, &old).files.unwrap().len(), 1);
+
+        // Máy này thêm key vào b trong khi máy kia xoá b → giữ entry, mật khẩu và key mới.
+        let acc = crate::keychain::entry_password("b");
+        let mut local = base.clone();
+        local.files.as_mut().unwrap().push(vf("3", "b", "z"));
+        local.secrets.insert(acc.clone(), "pw".into());
+        let mut b2 = base.clone();
+        b2.secrets.insert(acc.clone(), "pw".into());
+        let remote = v(vec![ent("a")], Some(vec![vf("1", "a", "x")]));
+        let m = merge_vaults(&b2, &local, &remote);
+        assert!(m.entries.iter().any(|e| e.id == "b"));
+        assert_eq!(m.secrets.get(&acc).map(String::as_str), Some("pw"));
+        let mut ids: Vec<_> = m.files.unwrap().into_iter().map(|f| f.id).collect();
+        ids.sort();
+        assert_eq!(ids, ["1", "3"]);
+
+        let mut restored = v(vec![ent("a")], None);
+        fill_files(&mut restored, &base.files);
+        assert_eq!(restored.files.unwrap().len(), 1, "chỉ điền file của entry còn tồn tại");
     }
 
     #[test]

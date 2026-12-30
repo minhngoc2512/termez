@@ -1,7 +1,7 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Plus, Search, KeyRound, Eye, EyeOff, Copy, Pencil, Trash2, Timer, Terminal,
-  Download, FolderKey, Folder, FolderPlus, ChevronRight, ChevronDown, FilePlus, Loader2,
+  Download, FolderKey, Folder, FolderPlus, ChevronRight, ChevronDown, FilePlus, Loader2, Paperclip,
 } from "lucide-react";
 import { api, VaultEntry } from "../lib/ipc";
 import { copyClearing } from "../lib/passwords";
@@ -12,6 +12,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { cn } from "@/lib/utils";
+import { EntryFiles } from "./EntryFiles";
 import { EntryForm } from "./EntryForm";
 import { ImportDialog } from "./ImportDialog";
 
@@ -114,6 +115,11 @@ export function VaultView() {
   const [folderDialog, setFolderDialog] = useState<{ parent?: string } | null>(null);
   const [folderName, setFolderName] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
+  const detailRef = useRef<HTMLDivElement>(null);
+  const [dropOver, setDropOver] = useState(false);
+  const [fileCounts, setFileCounts] = useState<Record<string, number>>({});
+  const loadCounts = () => api.entryFileCounts().then(setFileCounts).catch(() => {});
+  useEffect(() => { loadCounts(); }, [entries]);
 
   const CLIP_MS = 10000;
   const [clip, setClip] = useState<{ msg: string; endAt: number } | null>(null);
@@ -213,7 +219,7 @@ export function VaultView() {
     setPw(await api.entryPassword(sel.id).catch(() => ""));
   }
   async function del(en: VaultEntry) {
-    if (!(await confirmDialog({ title: "Delete entry", message: `Delete entry "${en.title}"?`, confirmText: "Delete", danger: true }))) return;
+    if (!(await confirmDialog({ title: "Delete entry", message: `Delete entry "${en.title}"${fileCounts[en.id] ? ` and its ${fileCounts[en.id]} attached file${fileCounts[en.id] === 1 ? "" : "s"}` : ""}?`, confirmText: "Delete", danger: true }))) return;
     setBusy("Deleting entry…");
     try {
       await api.deleteEntry(en.id);
@@ -438,6 +444,11 @@ export function VaultView() {
                           <KeyRound className="size-4 shrink-0 text-primary" />
                           <span className="truncate font-medium">{en.title}</span>
                           {en.has_totp === 1 && <Timer className="size-3.5 shrink-0 text-muted-foreground" />}
+                          {fileCounts[en.id] > 0 && (
+                            <span className="flex shrink-0 items-center gap-0.5 text-xs tabular-nums text-muted-foreground" title="Attached files">
+                              <Paperclip className="size-3.5" />{fileCounts[en.id]}
+                            </span>
+                          )}
                         </span>
                       </Td>
                       <Td muted>{en.username || "—"}</Td>
@@ -452,7 +463,10 @@ export function VaultView() {
           </div>
 
           {/* Detail pane */}
-          <div className="h-[44%] shrink-0 overflow-y-auto border-t border-border bg-card/40">
+          <div
+            ref={detailRef}
+            className={cn("h-[44%] shrink-0 overflow-y-auto border-t border-border bg-card/40", dropOver && "ring-2 ring-inset ring-primary")}
+          >
             {!sel ? (
               <div className="flex h-full items-center justify-center text-sm text-muted-foreground">
                 Select an entry to see its details.
@@ -523,6 +537,13 @@ export function VaultView() {
                     </Button>
                   </Field>
                 )}
+                <EntryFiles
+                  entry={sel}
+                  dropArea={detailRef}
+                  dropEnabled={!formOpen && !importOpen}
+                  onDragOver={setDropOver}
+                  onChanged={loadCounts}
+                />
                 {sel.notes && (
                   <div className="space-y-1">
                     <div className="text-xs text-muted-foreground">Notes</div>

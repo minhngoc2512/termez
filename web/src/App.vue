@@ -5,7 +5,7 @@ import logoUrl from "./assets/logo.svg"; // Vite sinh đường dẫn đúng v�
 const GITHUB = "https://github.com/minhngoc2512/termez";
 const RELEASES = "https://github.com/minhngoc2512/termez/releases/latest";
 const APT_URL = "https://minhngoc2512.github.io/termez/apt";
-const VERSION = "v0.4.3";
+const VERSION = "v0.4.4";
 
 const aptCmd =
   `curl -fsSL ${APT_URL}/termez-archive-keyring.gpg | sudo tee /usr/share/keyrings/termez.gpg >/dev/null\n` +
@@ -26,7 +26,7 @@ function copy(text, key) {
 const features = [
   { key: "Terminal", dot: "bg-prompt", title: "Multiplexed terminals", desc: "Real SSH PTYs with WebGL rendering, split panes and Broadcast. Find in the buffer with Ctrl+Shift+F, click links, and yank from vim or tmux straight to your clipboard." },
   { key: "Workspaces", dot: "bg-magenta", title: "Workspaces that tile", desc: "Every host is a task. Drag one onto another to split into a workspace, and switch back and forth without dropping a session." },
-  { key: "Vault", dot: "bg-cyan", title: "Password vault", desc: "A KeePassXC-style vault: folder tree, .kdbx import, TOTP, and a clipboard that clears itself after ten seconds." },
+  { key: "Vault", dot: "bg-cyan", title: "Password vault", desc: "A KeePassXC-style vault: folder tree, .kdbx import, TOTP, encrypted key files and folders attached to entries, and a clipboard that clears itself after ten seconds." },
   { key: "Storage", dot: "bg-amber", title: "Object storage", desc: "Browse S3, R2, GCS and MinIO — upload, download, and move files between buckets like SFTP." },
   { key: "Databases", dot: "bg-cyan", title: "Databases, built in", desc: "MySQL, MariaDB, PostgreSQL, ClickHouse, MongoDB, Redis and BigQuery — directly or through any host's SSH tunnel, with a read-only switch per connection." },
   { key: "SQL", dot: "bg-amber", title: "Query & manage", desc: "Schema tree, autocomplete and formatting, a sortable, filterable result grid, index and table management, and a live monitor that can kill slow queries." },

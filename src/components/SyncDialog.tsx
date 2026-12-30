@@ -286,7 +286,7 @@ export function SyncDialog({ open, onOpenChange }: Props) {
                           <>
                             <p className="text-muted-foreground">
                               {preview.summary.hosts} hosts · {preview.summary.keys} keys · {preview.summary.tunnels} tunnels ·{" "}
-                              {preview.summary.entries} vault entries · {preview.summary.buckets} storage ·{" "}
+                              {preview.summary.entries} vault entries · {preview.summary.files} files · {preview.summary.buckets} storage ·{" "}
                               {preview.summary.db_connections} databases · {preview.summary.secrets} secrets
                             </p>
                             {preview.summary.host_labels.length > 0 && (
